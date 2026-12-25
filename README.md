@@ -3,14 +3,14 @@
 PaperNav sortiert deine Belege automatisch in die passenden Ordner. So kannst du zum Beispiel Rechnungen aus Paperless-ngx für DATEV Belegtransfer bereitstellen.
 
 <!-- PaperNav download -->
-**[PaperNav für Windows herunterladen](https://github.com/culfin/PaperNav/releases/download/v2.4.1/PaperNav-2.4.1-x64.msi)** · Version 2.4.1 · [Anleitung](https://github.com/culfin/PaperNav/releases/download/v2.4.1/PaperNav-2.4.1-Anleitung.txt)
+**[PaperNav für Windows herunterladen](https://github.com/culfin/PaperNav/releases/download/v2.5.0/PaperNav-2.5.0-x64.msi)** · Version 2.5.0 · [Anleitung](https://github.com/culfin/PaperNav/releases/download/v2.5.0/PaperNav-2.5.0-Anleitung.txt)
 <!-- /PaperNav download -->
 
 ## Loslegen
 
 1. Öffne die heruntergeladene Datei und folge den Schritten im Fenster.
 2. Starte **PaperNav** über das Windows-Startmenü.
-3. Erstelle deinen ersten Workflow und teste ihn mit einer Beispieldatei in einem separaten Ordner.
+3. Klicke im leeren Profil auf **Einrichtungsassistent starten**. Wähle den Paperless-Ordner, den DATEV-Mandantenordner und das zugehörige Archiv. Prüfe die acht Vorschläge und wähle **Pausiert speichern**. Über **Alle testen** kannst du die Abläufe vor der Freigabe prüfen.
 
 **Updates kommen automatisch.** Du brauchst kein GitHub-Konto. Unter **Verwaltung** kannst du Updates ausschalten.
 
