@@ -332,13 +332,18 @@ jobs:
           [Belegblick.Background]::Halt($e)
           "PASS $env:BASE_VERSION to $v (CSV $env:CSV_MODE) - 8 workflows, backup, journal and duplicate protection. SHA256 $env:MSI_SHA" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
   reboot:
-    name: Windows / reboot / login / paused
+    name: Windows / reboot / login / ${{ matrix.mode }}
     if: github.repository_id == '1511493884' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [paused, active]
     env:
+      MODE: ${{ matrix.mode }}
       START: legacy
       DRAFT: ${{ inputs.draft }}
     steps:
@@ -422,7 +427,8 @@ jobs:
           $env:RUNNER_TEMP='C:\PLLab'
           $env:BASE_VERSION='2.5.0'
           $env:CSV_MODE='custom'
-          $env:STATE='paused'
+          $env:STATE='@MODE@'
+          $active=$env:STATE -eq 'active'
           $env:TARGET_VERSION=(Get-Content "$PSScriptRoot\Candidate\version.json" -Raw|ConvertFrom-Json).version
           $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
           $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -456,28 +462,103 @@ jobs:
             if((Get-ItemProperty $key).Belegblick -ne ('"'+$exe+'" --worker')){throw 'Wrong autostart'}
             if((Get-Item $exe).VersionInfo.FileVersion -ne "$v.0"){throw 'Wrong version'}
           }
+          function ActiveSnapshot {
+            $files=@(Get-ChildItem "$d\Workflows.json","$d\Hintergrund.json","$d\*.bestand","$d\Journal\*.json" -File)
+            if($files.Count -ne 11){throw 'Missing state'}
+            $files|Sort-Object FullName|ForEach-Object {"$($_.FullName)|$((Get-FileHash $_.FullName).Hash)"}
+          }
+          function WaitWorker {
+            $activation=Get-Content "$d\Hintergrund.json" -Raw|ConvertFrom-Json
+            if($activation.rules.Count -ne 8){throw 'Missing rules'}
+            foreach($tick in 1..120){
+              Start-Sleep 1
+              if(!(Test-Path "$d\Status.json")){continue}
+              $h=Get-Content "$d\Status.json" -Raw|ConvertFrom-Json
+              $p=Get-Process Belegblick -ErrorAction SilentlyContinue
+              if(@($p).Count -eq 1 -and $p.Path -eq $exe -and $p.SessionId -eq $session -and $p.Id -eq $h.pid -and
+                 $p.StartTime.ToUniversalTime() -ge $boot -and (Get-Item "$d\Status.json").LastWriteTimeUtc -ge $boot -and
+                 $h.revision -eq $activation.revision -and !$h.problem){return}
+            }
+            throw 'No healthy worker'
+          }
+          function TestRoutes {
+            if(Compare-Object $snapshot @(ActiveSnapshot)){throw 'State changed'}
+            if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count){throw 'Replay on login'}
+            $port.WriteLine('Worker started automatically. Eight rules and previous journal intact')
+          [void][Reflection.Assembly]::LoadFrom($exe)
+          $e=[Belegblick.Engine]::new($d)
+          [Belegblick.Background]::Restore($e)
+          if(!$e.running -or @($e.rules|Where-Object enabled).Count -ne 8){throw 'Freigaben'}
+
+          [IO.File]::Copy("$test\removed.txt","$test\Originals\Kasse\renamed.txt")
+          $targets='Rechnungen','Kasse','Steuerberater','Kasse','Kasse','Kasse','Kasse'
+          foreach($i in 0..7){
+            $ext=if($i -in 4..6){'csv'}else{'txt'}
+            [IO.File]::WriteAllText("$($e.rules[$i].source)\item$i.$ext","synthetic-$i")
+          }
+          foreach($wait in 1..45){
+            Start-Sleep -Seconds 1
+            if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count -ge 7 -and (Test-Path "$test\Inbox\Digitale Zahlungsbelege\????-??-??-item7.txt")){break}
+          }
+          foreach($i in 0..6){
+            $ext=if($i -ge 4){'csv'}else{'txt'}
+            $out="$test\Destination\$($targets[$i])\item$i.$ext"
+            if([IO.File]::ReadAllText($out) -ne "synthetic-$i"){throw "Routing $i"}
+            $src="$($e.rules[$i].source)\item$i.$ext"
+            if($i -ge 4){
+              $hash=(Get-FileHash $out).Hash
+              if((Test-Path $src) -or (Get-FileHash "$($e.rules[$i].backup)\$hash.csv").Hash -ne $hash){throw 'CSV backup'}
+            }elseif((Get-FileHash $src).Hash -ne (Get-FileHash $out).Hash){throw 'Original changed'}
+          }
+          $dated=@(Get-ChildItem "$test\Inbox\Digitale Zahlungsbelege" -File)
+          if($dated.Count -ne 1 -or $dated[0].Name -notmatch '^\d{4}-\d\d-\d\d-item7\.txt$' -or [IO.File]::ReadAllText($dated[0].FullName) -ne 'synthetic-7'){throw 'Date rule'}
+          Write-Host 'PASS 4 copy routes, 3 CSV routes with backups and 1 date rename'
+          if(!(Select-String -Path "$d\Protokoll.jsonl" -Pattern 'Gesperrt.*renamed.txt' -Quiet)){throw 'Missing rejection'}
+          if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count -ne 7 -or @(Get-ChildItem "$d\Journal\*.json").Count -ne 8){throw 'Unexpected delivery'}
+          if(!(Test-Path "$test\Originals\Kasse\existing.txt") -or !(Test-Path "$test\Originals\Kasse\renamed.txt")){throw 'Source removed'}
+          Write-Host 'PASS pre-upgrade receipt blocked with different name in another folder and existing file skipped'
+            $port.WriteLine('Verified 4 copies, 3 CSV backups, 1 date rule and prior duplicate rejection')
+            New-Item C:\PLLab\PickedUp -ItemType Directory|Out-Null
+            $sent=@(Get-ChildItem "$test\Destination" -Recurse -File)
+            if(@($sent|Get-FileHash|Select-Object -ExpandProperty Hash -Unique).Count -ne 7){throw 'Duplicate content'}
+            $sent|Move-Item -Destination C:\PLLab\PickedUp
+            Copy-Item C:\PLLab\PickedUp\item0.txt "$test\Originals\Kasse\repeat.txt"
+            Start-Sleep 20
+            if(!(Select-String -Path "$d\Protokoll.jsonl" -Pattern 'Gesperrt.*repeat.txt' -Quiet)){throw 'Missing new duplicate rejection'}
+            if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count -or @(Get-ChildItem "$d\Journal\*.json").Count -ne 8){throw 'Replay after pickup'}
+            $h=Get-Content "$d\Status.json" -Raw|ConvertFrom-Json
+            if((Get-Process -Id $h.pid).Path -ne $exe -or (Get-Item "$d\Status.json").LastWriteTimeUtc -lt [datetime]::UtcNow.AddSeconds(-12)){throw 'Worker stopped'}
+            $port.WriteLine('PASS reboot login autostart active 8/8 seven unique deliveries no replay after pickup')
+          }
           if(!$After){
             New-Item C:\PLLab -ItemType Directory|Out-Null
             Copy-Item "$PSScriptRoot\Candidate","$PSScriptRoot\baseline.msi" C:\PLLab -Recurse
             & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\Seed.ps1" | ForEach-Object { if($_ -match '^Seed error line [0-9]+$'){$port.WriteLine($_)} }
             if($LASTEXITCODE){throw 'Seed failed'}
+            if($active){$snapshot=@(ActiveSnapshot)}else{
             if(@(Get-ChildItem $test -File -Recurse -Filter 'pause*').Count -ne 8){throw 'Missing samples'}
             $snapshot=@(Get-PauseSnapshot)
+            }
             $snapshot|Export-Clixml C:\PLLab\hashes.xml
-            $port.WriteLine('Seeded eight paused workflows and one journal entry')
+            $port.WriteLine('Seeded eight workflows and one journal entry')
             $first=Start-Process $exe -ArgumentList '--worker' -WindowStyle Hidden -PassThru
             foreach($i in 1..240){
               Start-Sleep 1
-              if((Test-Path "$d\UpdateStatus.txt") -and (Get-Content "$d\UpdateStatus.txt" -Raw) -like "Version $v installiert*" -and $first.HasExited -and !(Get-Process Installation,Belegblick -ErrorAction SilentlyContinue)){break}
+              if((Test-Path "$d\UpdateStatus.txt") -and (Get-Content "$d\UpdateStatus.txt" -Raw) -like "Version $v installiert*" -and $first.HasExited -and ($active -or !(Get-Process Installation,Belegblick -ErrorAction SilentlyContinue))){break}
             }
             Start-Sleep 5
             VerifyRun
+            if($active){
+              WaitWorker
+              if(Compare-Object $snapshot @(ActiveSnapshot)){throw 'State changed during upgrade'}
+            }else{
             Assert-Pause 'updated'
             Move-Item "$d\UpdateStatus.txt" C:\PLLab\preboot.txt
+            }
             @($sid,$boot.Ticks,$env:USERPROFILE)|Export-Clixml C:\PLLab\identity.xml
             if(!(Test-Path ($key+'Once'))){New-Item ($key+'Once')|Out-Null}
             New-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' -Name PLBootCheck -Value ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -After')|Out-Null
-            $port.WriteLine("Updated to $v and paused. Reboot requested")
+            $port.WriteLine("Updated to $v state=$env:STATE. Reboot requested")
             shutdown.exe /r /t 5 /f
             if($LASTEXITCODE){throw 'Guest restart failed'}
           }else{
@@ -485,16 +566,20 @@ jobs:
             if($sid -ne $old[0] -or $boot.Ticks -le $old[1] -or $env:USERPROFILE -ne $old[2]){throw 'Wrong boot or user'}
             $snapshot=@(Import-Clixml C:\PLLab\hashes.xml)
             VerifyRun
+            if($active){WaitWorker}else{
             foreach($i in 1..180){
               Start-Sleep 1
               if((Test-Path "$d\UpdateStatus.txt") -and !(Get-Process Belegblick -ErrorAction SilentlyContinue)){break}
             }
             Start-Sleep 25
+            }
             $shell=Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session"
             if(!$shell -or (Invoke-CimMethod -InputObject @($shell)[0] -MethodName GetOwnerSid).Sid -ne $sid){throw 'No interactive desktop'}
+            if($active){TestRoutes}else{
             if((Get-Item "$d\UpdateStatus.txt").LastWriteTimeUtc -lt $boot -or (Get-Content "$d\UpdateStatus.txt" -Raw).Trim() -ne 'PaperLook ist auf dem neuesten Stand.'){throw 'Autostart not proven'}
             Assert-Pause 'login'
             $port.WriteLine('PASS reboot login autostart paused 0/8 journal and files unchanged')
+            }
           }
           }catch{
             $port.WriteLine("FAIL guest line $($_.InvocationInfo.ScriptLineNumber) $($_.Exception.GetType().Name)")
@@ -617,7 +702,7 @@ jobs:
           id=$(cat /proc/sys/kernel/random/uuid)
           echo "$id" >media/PL-BOOT.TAG
           machine="PL-$(echo "$id" | tr -d '-' | cut -c1-12)"
-          sed -i "s/@UUID@/$id/g;s/@MACHINE@/$machine/g" media/*.ps1 media/Autounattend.xml
+          sed -i "s/@MODE@/$MODE/g;s/@UUID@/$id/g;s/@MACHINE@/$machine/g" media/*.ps1 media/Autounattend.xml
           sed -i "s/@PASS@/Lab!9$(openssl rand -hex 18)/g" media/Autounattend.xml
           pwsh -NoProfile -Command '
             $ErrorActionPreference="Stop"
@@ -642,6 +727,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
+          expected='PASS reboot login autostart paused 0/8 journal and files unchanged'
+          if [[ "$MODE" == active ]]; then expected='PASS reboot login autostart active 8/8 seven unique deliveries no replay after pickup'; fi
           touch results.log
           qemu-system-x86_64 -accel kvm -machine pc -cpu host -smp 2 -m 5G -uuid "$GUEST_ID" -nic none -display none -monitor none -serial file:results.log \
             -drive file=win.qcow2,if=ide,index=0,cache=unsafe -drive file=win.iso,if=ide,index=2,media=cdrom,readonly=on \
@@ -652,11 +739,10 @@ jobs:
             sleep 5
             kill -0 "$vm"
             if grep -q '^FAIL' results.log; then cat results.log; exit 1; fi
-            if grep -qx 'PASS reboot login autostart paused 0/8 journal and files unchanged' results.log; then
+            if grep -Fqx "$expected" results.log; then
               cat results.log | tee -a "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             if (( i % 12 == 0 )); then du -h win.qcow2; tail -2 results.log; fi
           done
           exit 1
-
