@@ -222,7 +222,9 @@ jobs:
             [IO.File]::WriteAllText("$invalid\$pkg",'deliberately invalid')
             [IO.File]::WriteAllText($config,$invalid)
             Restart-Paused 'rejected package'
-            if((Get-Content "$d\UpdateStatus.txt" -Raw) -notmatch 'fehlgeschlagen.*Pr.fsumme' -or (Get-Item $exe).VersionInfo.FileVersion -ne "$env:BASE_VERSION.0" -or (Test-Path "$d\Update-bereit")){throw 'Expected checksum rejection'}
+            $rejection=[IO.File]::ReadAllText("$d\UpdateStatus.txt")
+            Write-Host $rejection
+            if($rejection -notmatch 'fehlgeschlagen.*Pr.fsumme' -or (Get-Item $exe).VersionInfo.FileVersion -ne "$env:BASE_VERSION.0" -or (Test-Path "$d\Update-bereit")){throw 'Expected checksum rejection'}
             Move-Item "$d\UpdateStatus.txt" "$env:RUNNER_TEMP\rejection.txt"
             Move-Item $config "$env:RUNNER_TEMP\rejected-source.txt"
             if($env:DRAFT){[IO.File]::WriteAllText($config,"$env:RUNNER_TEMP\Candidate")}
