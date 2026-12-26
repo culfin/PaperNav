@@ -331,3 +331,332 @@ jobs:
           Write-Host 'PASS pre-upgrade receipt blocked with different name in another folder and existing file skipped'
           [Belegblick.Background]::Halt($e)
           "PASS $env:BASE_VERSION to $v (CSV $env:CSV_MODE) - 8 workflows, backup, journal and duplicate protection. SHA256 $env:MSI_SHA" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+  reboot:
+    name: Windows / reboot / login / paused
+    if: github.repository_id == '1511493884' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions:
+      contents: write
+    env:
+      START: legacy
+      DRAFT: ${{ inputs.draft }}
+    steps:
+      - name: Download exact release files without running them
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.digest }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if('${{ runner.environment }}' -ne 'github-hosted'){throw 'Hosted runner required'}
+          $api="https://api.github.com/repos/culfin/PaperLook/releases"
+          $headers=@{Authorization="Bearer $env:GH_TOKEN"}
+          $latest=Invoke-RestMethod "$api/latest" -Headers $headers
+          $candidate=$latest
+          if($env:DRAFT){
+            if($env:DRAFT -notmatch '^[0-9]+$' -or $env:EXPECTED -notmatch '^[0-9a-f]{64}$'){throw 'Invalid inputs'}
+            $candidate=Invoke-RestMethod "$api/$env:DRAFT" -Headers $headers
+            if(!$candidate.draft){throw 'Draft required'}
+          }elseif($env:EXPECTED){throw 'Missing draft'}
+          $feed="$env:RUNNER_TEMP/Candidate"
+          [void][IO.Directory]::CreateDirectory($feed)
+          function FetchAsset($release,$name,$dest){
+            $asset=@($release.assets|Where-Object name -ceq $name)
+            if($asset.Count -ne 1 -or $asset[0].state -ne 'uploaded'){throw "Missing $name"}
+            $url="$api/assets/$($asset[0].id)"
+            Invoke-WebRequest $url -Headers @{Authorization=$headers.Authorization;Accept='application/octet-stream'} -OutFile $dest
+            if("sha256:$((Get-FileHash $dest).Hash)" -ne $asset[0].digest){throw "Digest mismatch $name"}
+          }
+          FetchAsset $candidate version.json "$feed/version.json"
+          $r=Get-Content "$feed/version.json" -Raw|ConvertFrom-Json
+          $v=$r.version
+          if($v -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$' -or ($env:EXPECTED -and $env:EXPECTED -ne $r.sha256)){throw 'Invalid manifest'}
+          if($candidate.tag_name -cne "v$v" -and !($candidate.draft -and $candidate.tag_name -match '^check-[a-f0-9]{32}$' -and $latest.tag_name -ceq "v$v")){throw 'Wrong tag'}
+          foreach($brand in 'PaperNav','PaperLook'){
+            $name="$brand-$v-x64.msi"
+            FetchAsset $candidate $name "$feed/$name"
+            if((Get-FileHash "$feed/$name").Hash -ne $r.sha256){throw 'Unexpected MSI'}
+          }
+          $source=$latest
+          if($env:START -eq 'legacy'){
+            $source=Invoke-RestMethod "$api/tags/v2.5.0" -Headers $headers
+          }elseif($latest.tag_name -eq "v$v"){
+            $list=Invoke-RestMethod "${api}?per_page=100" -Headers $headers
+            $source=$list|Where-Object {!$_.draft -and !$_.prerelease -and $_.tag_name -match '^v\d+\.\d+\.\d+$' -and [version]$_.tag_name.Substring(1) -lt [version]$v}|Sort-Object {[version]$_.tag_name.Substring(1)} -Descending|Select-Object -First 1
+          }
+          if($source.tag_name -notmatch '^v\d+\.\d+\.\d+$'){throw 'Missing baseline'}
+          $from=$source.tag_name.Substring(1)
+          if([version]$from -ge [version]$v){throw 'Expected upgrade'}
+          $client=if([version]$from -lt [version]'2.7.0'){'PaperNav'}else{'PaperLook'}
+          $msi="$env:RUNNER_TEMP/baseline.msi"
+          FetchAsset $source "$client-$from-x64.msi" $msi
+          if($from -eq '2.5.0' -and (Get-FileHash $msi).Hash -ne '92B8B8143754C603E50AD935C5B1A34C42C421B083914F79C7DB5D1057381109'){throw 'Unexpected legacy MSI'}
+          "BASE_VERSION=$from","TARGET_VERSION=$v","CLIENT_NAME=$client","MSI_SHA=$($r.sha256)"|Add-Content $env:GITHUB_ENV
+          Write-Host "Testing $client $from to PaperLook $v / SHA256 $($r.sha256)"
+      - name: Prepare disposable offline Windows guest
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          test -c /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils genisoimage mtools acl >/dev/null
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm
+          cd "$RUNNER_TEMP"
+          mkdir media
+          cp -r baseline.msi Candidate media/
+          touch media/PL-BOOT.TAG
+          cat >media/Guest.ps1 <<'GUEST'
+          param([switch]$After)
+          $ErrorActionPreference='Stop'
+          if($env:COMPUTERNAME -ne '@MACHINE@' -or $env:GITHUB_ACTIONS){throw 'Wrong guest'}
+          $port=[IO.Ports.SerialPort]::new('COM1',115200)
+          $port.Open()
+          try {
+          $port.WriteLine('Logon command entered')
+          if((Get-Content "$PSScriptRoot\PL-BOOT.TAG" -Raw).Trim() -ne '@UUID@'){throw 'Wrong VM media'}
+          if(Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter = True'){throw 'Offline guest required'}
+          if(!(Test-Path "$PSScriptRoot\PL-BOOT.TAG")){throw 'No marker'}
+          if([IO.DriveInfo]::new($PSScriptRoot).DriveType -ne 'CDRom'){throw 'Not CD'}
+          $port.WriteLine("Interactive guest after=$After")
+          $env:RUNNER_TEMP='C:\PLLab'
+          $env:BASE_VERSION='2.5.0'
+          $env:CSV_MODE='custom'
+          $env:STATE='paused'
+          $env:TARGET_VERSION=(Get-Content "$PSScriptRoot\Candidate\version.json" -Raw|ConvertFrom-Json).version
+          $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $session=(Get-Process -Id $PID).SessionId
+          if($session -lt 1 -or $env:USERNAME -ne 'Administrator'){throw 'No interactive account'}
+          $port.WriteLine("Boot UTC $($boot.ToString('o')) console session $session")
+          $exe="$env:LOCALAPPDATA\Programs\Belegblick\Belegblick.exe"
+          $d="$env:LOCALAPPDATA\Belegblick\Daten"
+          $test="$env:RUNNER_TEMP\Mock"
+          $v=$env:TARGET_VERSION
+          $dir="$d\Updates\$v"
+          function Get-PauseSnapshot {
+            $paths=@("$d\Workflows.json","$d\Hintergrund.json","$d\*.bestand","$d\Journal\*","$d\Status.json","$d\Protokoll.jsonl")
+            $items=@(Get-ChildItem $paths -File -Force)
+            $items+=@(Get-ChildItem $test -File -Recurse -Force)
+            if(Test-Path "$d\CSV-Sicherung"){$items+=@(Get-ChildItem "$d\CSV-Sicherung" -File -Recurse -Force)}
+            $items|Sort-Object FullName|ForEach-Object {"$($_.FullName)|$((Get-FileHash -LiteralPath $_.FullName).Hash)"}
+          }
+          function Assert-Pause([string]$phase) {
+            $pause=Get-Content "$d\Hintergrund.json" -Raw|ConvertFrom-Json
+            if($null -eq $pause.rules -or $pause.rules.Count -ne 0){throw "Reactivated: $phase"}
+            if(Get-Process Belegblick -ErrorAction SilentlyContinue){throw "Worker still running: $phase"}
+            if(Compare-Object $snapshot @(Get-PauseSnapshot)){throw "Inputs, outputs, status, log or profile changed: $phase"}
+            $inspect=Start-Process powershell.exe -ArgumentList ('-NoProfile -NonInteractive -File "'+$env:RUNNER_TEMP+'\InspectPause.ps1"') -WindowStyle Hidden -PassThru
+            if(!$inspect.WaitForExit(20000) -or $inspect.ExitCode -ne 0){throw "Pause restore failed: $phase"}
+            if(Compare-Object $snapshot @(Get-PauseSnapshot)){throw "Unexpected changes on restore: $phase"}
+            Write-Host "PASS pause $phase / 0 of 8 active / inputs and journal unchanged"
+          }
+          $key='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function VerifyRun {
+            if((Get-ItemProperty $key).Belegblick -ne ('"'+$exe+'" --worker')){throw 'Wrong autostart'}
+            if((Get-Item $exe).VersionInfo.FileVersion -ne "$v.0"){throw 'Wrong version'}
+          }
+          if(!$After){
+            New-Item C:\PLLab -ItemType Directory|Out-Null
+            Copy-Item "$PSScriptRoot\Candidate","$PSScriptRoot\baseline.msi" C:\PLLab -Recurse
+            & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PSScriptRoot\Seed.ps1" | ForEach-Object { if($_ -match '^Seed error line [0-9]+$'){$port.WriteLine($_)} }
+            if($LASTEXITCODE){throw 'Seed failed'}
+            if(@(Get-ChildItem $test -File -Recurse -Filter 'pause*').Count -ne 8){throw 'Missing samples'}
+            $snapshot=@(Get-PauseSnapshot)
+            $snapshot|Export-Clixml C:\PLLab\hashes.xml
+            $port.WriteLine('Seeded eight paused workflows and one journal entry')
+            $first=Start-Process $exe -ArgumentList '--worker' -WindowStyle Hidden -PassThru
+            foreach($i in 1..240){
+              Start-Sleep 1
+              if((Test-Path "$d\UpdateStatus.txt") -and (Get-Content "$d\UpdateStatus.txt" -Raw) -like "Version $v installiert*" -and $first.HasExited -and !(Get-Process Installation,Belegblick -ErrorAction SilentlyContinue)){break}
+            }
+            Start-Sleep 5
+            VerifyRun
+            Assert-Pause 'updated'
+            Move-Item "$d\UpdateStatus.txt" C:\PLLab\preboot.txt
+            @($sid,$boot.Ticks,$env:USERPROFILE)|Export-Clixml C:\PLLab\identity.xml
+            if(!(Test-Path ($key+'Once'))){New-Item ($key+'Once')|Out-Null}
+            New-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' -Name PLBootCheck -Value ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -After')|Out-Null
+            $port.WriteLine("Updated to $v and paused. Reboot requested")
+            shutdown.exe /r /t 5 /f
+            if($LASTEXITCODE){throw 'Guest restart failed'}
+          }else{
+            $old=Import-Clixml C:\PLLab\identity.xml
+            if($sid -ne $old[0] -or $boot.Ticks -le $old[1] -or $env:USERPROFILE -ne $old[2]){throw 'Wrong boot or user'}
+            $snapshot=@(Import-Clixml C:\PLLab\hashes.xml)
+            VerifyRun
+            foreach($i in 1..180){
+              Start-Sleep 1
+              if((Test-Path "$d\UpdateStatus.txt") -and !(Get-Process Belegblick -ErrorAction SilentlyContinue)){break}
+            }
+            Start-Sleep 25
+            $shell=Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session"
+            if(!$shell -or (Invoke-CimMethod -InputObject @($shell)[0] -MethodName GetOwnerSid).Sid -ne $sid){throw 'No interactive desktop'}
+            if((Get-Item "$d\UpdateStatus.txt").LastWriteTimeUtc -lt $boot -or (Get-Content "$d\UpdateStatus.txt" -Raw).Trim() -ne 'PaperLook ist auf dem neuesten Stand.'){throw 'Autostart not proven'}
+            Assert-Pause 'login'
+            $port.WriteLine('PASS reboot login autostart paused 0/8 journal and files unchanged')
+          }
+          }catch{
+            $port.WriteLine("FAIL guest line $($_.InvocationInfo.ScriptLineNumber) $($_.Exception.GetType().Name)")
+            throw
+          }finally{$port.Close()}
+          GUEST
+          cat >media/Seed.ps1 <<'SEED'
+          param([switch]$After)
+          $ErrorActionPreference='Stop'
+          if($env:COMPUTERNAME -ne '@MACHINE@' -or $env:GITHUB_ACTIONS){throw 'Wrong guest'}
+          if((Get-Content "$PSScriptRoot\PL-BOOT.TAG" -Raw).Trim() -ne '@UUID@'){throw 'Wrong VM media'}
+          if(Get-CimInstance Win32_NetworkAdapter -Filter 'PhysicalAdapter = True'){throw 'Offline guest required'}
+          if(!(Test-Path "$PSScriptRoot\PL-BOOT.TAG")){throw 'No marker'}
+          if([IO.DriveInfo]::new($PSScriptRoot).DriveType -ne 'CDRom'){throw 'Not CD'}
+          trap {Write-Host "Seed error line $($_.InvocationInfo.ScriptLineNumber)"; exit 1}
+          $ErrorActionPreference='Stop'
+          $exe="$env:LOCALAPPDATA\Programs\Belegblick\Belegblick.exe"
+          $d="$env:LOCALAPPDATA\Belegblick\Daten"
+          if((Test-Path $exe) -or (Test-Path $d)){throw 'Expected fresh profile'}
+          $msi="$env:RUNNER_TEMP\baseline.msi"
+          $p=Start-Process msiexec.exe -ArgumentList ('/i "'+$msi+'" /qn /norestart REBOOT=ReallySuppress') -Wait -WindowStyle Hidden -PassThru
+          if($p.ExitCode -ne 0){throw "Baseline MSI exit $($p.ExitCode)"}
+          if((Get-Item $exe).VersionInfo.FileVersion -ne "$env:BASE_VERSION.0"){throw 'Wrong baseline'}
+          Write-Host 'PASS installed baseline in empty profile'
+          [void][Reflection.Assembly]::LoadFrom($exe)
+          $test="$env:RUNNER_TEMP\Mock"
+          $plan=[Belegblick.SetupPlan]::new()
+          $plan.originals="$test\Originals"
+          $plan.consume="$test\Inbox"
+          $plan.client="$test\Destination"
+          $plan.archive="$test\Archive"
+          if($env:CSV_MODE -eq 'custom'){
+            $plan.backup="$test\CSV"
+            [void][IO.Directory]::CreateDirectory($plan.backup)
+          }
+          $daily='Tagesabschl'+[char]252+'sse'
+          foreach($n in 'Rechnungen','Kasse','Steuerberater',$daily){
+            [void][IO.Directory]::CreateDirectory("$($plan.originals)\$n")
+            if($n -ne 'Rechnungen'){[void][IO.Directory]::CreateDirectory("$($plan.consume)\$n")}
+            if($n -ne $daily){[void][IO.Directory]::CreateDirectory("$($plan.client)\$n")}
+          }
+          [void][IO.Directory]::CreateDirectory("$($plan.consume)\Digitale Zahlungsbelege")
+          [void][IO.Directory]::CreateDirectory($plan.archive)
+          $e=[Belegblick.Engine]::new($d)
+          [void]$e.Suggest($plan)
+          $e.Setup($plan)
+          $backupPath=if($env:CSV_MODE -eq 'custom'){"$test\CSV"}else{"$d\CSV-Sicherung"}
+          if($e.rules[4].backup -ne $backupPath){throw 'Backup path'}
+          if($e.rules.Count -ne 8){throw 'Missing rules'}
+          [IO.File]::WriteAllText("$test\Originals\Kasse\existing.txt",'baseline only')
+          [void]$e.Test($e.rules)
+          foreach($r in $e.rules){$e.Arm($r.id)}
+          $e.Start()
+          [Belegblick.Background]::Persist($e)
+          [IO.File]::WriteAllText("$test\Originals\Rechnungen\before.txt",'prior receipt')
+          $e.Tick()
+          $e.Tick()
+          if(!$e.running){throw $e.status}
+          [IO.File]::Move("$test\Destination\Rechnungen\before.txt","$test\removed.txt")
+          [IO.File]::Move("$test\Originals\Rechnungen\before.txt","$test\outside.txt")
+          if(@(Get-ChildItem "$d\Journal\*.json").Count -ne 1){throw 'Missing old journal'}
+          if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count){throw 'Queue not empty'}
+          if((Test-Path "$d\Updatequelle.txt") -or (Test-Path "$d\UpdateStatus.txt")){throw 'Unexpected override'}
+            [IO.File]::WriteAllText("$d\Updatequelle.txt","$env:RUNNER_TEMP\Candidate")
+          if($env:STATE -eq 'paused'){
+            # Leave a stale positive status behind, like a stopped workstation.
+            $old=Get-Content "$d\Hintergrund.json" -Raw|ConvertFrom-Json
+            if($old.rules.Count -ne 8){throw 'Expected initial activation'}
+            $stale=@{pid=$PID;revision=$old.revision;time='01.01.2020 10:00:00';problem=''}|ConvertTo-Json
+            [IO.File]::WriteAllText("$d\Status.json",$stale)
+            [Belegblick.Background]::Halt($e)
+            if([Belegblick.Background]::Active($d)){throw 'Halt did not clear activation'}
+            foreach($i in 0..7){
+              $ext=if($i -in 4..6){'csv'}else{'txt'}
+              [IO.File]::WriteAllText("$($e.rules[$i].source)\pause$i.$ext","pending-$i")
+            }
+            $check=@'
+          $ErrorActionPreference='Stop'
+          $exe="$env:LOCALAPPDATA\Programs\Belegblick\Belegblick.exe"
+          $d="$env:LOCALAPPDATA\Belegblick\Daten"
+          [void][Reflection.Assembly]::LoadFrom($exe)
+          $e=[Belegblick.Engine]::new($d)
+          [Belegblick.Background]::Restore($e)
+          if($e.running -or [Belegblick.Background]::Active($d) -or $e.rules.Count -ne 8 -or @($e.rules|Where-Object enabled).Count){throw 'Unexpected activation'}
+          if(![Belegblick.Updates]::FreeQueues($d)){throw 'Paused inputs blocked the updater'}
+
+          '@
+            [IO.File]::WriteAllText("$env:RUNNER_TEMP\InspectPause.ps1",$check)
+            Write-Host 'PASS persisted pause with eight waiting files and stale status'
+          }
+          Write-Host 'PASS 8 template rules and prior ticket'
+          SEED
+          cat >media/Autounattend.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <settings pass="windowsPE">
+          <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+          <SetupUILanguage><UILanguage>en-US</UILanguage></SetupUILanguage>
+          <InputLocale>en-US</InputLocale><SystemLocale>en-US</SystemLocale><UILanguage>en-US</UILanguage><UserLocale>en-US</UserLocale>
+          </component>
+          <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+          <DiskConfiguration><Disk wcm:action="add"><DiskID>0</DiskID><WillWipeDisk>true</WillWipeDisk>
+          <CreatePartitions><CreatePartition wcm:action="add"><Order>1</Order><Type>Primary</Type><Extend>true</Extend></CreatePartition></CreatePartitions>
+          <ModifyPartitions><ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Active>true</Active><Format>NTFS</Format><Letter>C</Letter></ModifyPartition></ModifyPartitions>
+          </Disk></DiskConfiguration>
+          <ImageInstall><OSImage><InstallFrom><MetaData wcm:action="add"><Key>/IMAGE/INDEX</Key><Value>2</Value></MetaData></InstallFrom>
+          <InstallTo><DiskID>0</DiskID><PartitionID>1</PartitionID></InstallTo></OSImage></ImageInstall>
+          <UserData><AcceptEula>true</AcceptEula><FullName>Lab</FullName><Organization>Lab</Organization></UserData>
+          </component></settings>
+          <settings pass="specialize"><component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"><ComputerName>@MACHINE@</ComputerName><TimeZone>UTC</TimeZone></component></settings>
+          <settings pass="oobeSystem"><component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+          <UserAccounts><AdministratorPassword><Value>@PASS@</Value><PlainText>true</PlainText></AdministratorPassword></UserAccounts>
+          <AutoLogon><Password><Value>@PASS@</Value><PlainText>true</PlainText></Password><Enabled>true</Enabled><LogonCount>2</LogonCount><Username>Administrator</Username></AutoLogon>
+          <OOBE><HideEULAPage>true</HideEULAPage><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
+          <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><Description>Guest test</Description>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$f = (Get-PSDrive -PSProvider FileSystem | ForEach-Object {Join-Path $_.Root 'Guest.ps1'} | Where-Object {Test-Path $_} | Select-Object -First 1); &amp; $f"</CommandLine>
+          </SynchronousCommand></FirstLogonCommands>
+          </component></settings></unattend>
+          XML
+          id=$(cat /proc/sys/kernel/random/uuid)
+          echo "$id" >media/PL-BOOT.TAG
+          machine="PL-$(echo "$id" | tr -d '-' | cut -c1-12)"
+          sed -i "s/@UUID@/$id/g;s/@MACHINE@/$machine/g" media/*.ps1 media/Autounattend.xml
+          sed -i "s/@PASS@/Lab!9$(openssl rand -hex 18)/g" media/Autounattend.xml
+          pwsh -NoProfile -Command '
+            $ErrorActionPreference="Stop"
+            [void]([xml](Get-Content media/Autounattend.xml -Raw))
+            Get-ChildItem media/*.ps1 | ForEach-Object {[void][scriptblock]::Create((Get-Content $_ -Raw))}
+          '
+          genisoimage -quiet -J -r -o lab.iso media
+          truncate -s 1440K floppy.img
+          mformat -i floppy.img -f 1440 ::
+          mcopy -i floppy.img media/Autounattend.xml ::
+          echo 'Lab media and script syntax checked'
+          url='https://software-static.download.prss.microsoft.com/sg/download/888969d5-f34g-4e03-ac9d-1f9786c66749/SERVER_EVAL_x64FRE_en-us.iso'
+          for attempt in 1 2 3 4; do
+            if curl --connect-timeout 20 --max-time 480 --fail --silent --show-error -o win.iso "$url" && test "$(stat -c %s win.iso)" = 5044094976; then break; fi
+            url='https://software-static.download.prss.microsoft.com/sg/download/888969d5-f34g-4e03-ac9d-1f9786c66749/SERVER_EVAL_x64FRE_en-us.iso'"?ci=$GITHUB_RUN_ID-$attempt"
+            sleep 4
+          done
+          test "$(stat -c %s win.iso)" = 5044094976
+          echo "GUEST_ID=$id" >> "$GITHUB_ENV"
+          qemu-img create -f qcow2 win.qcow2 64G
+      - name: Verify Windows reboot and interactive login
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          touch results.log
+          qemu-system-x86_64 -accel kvm -machine pc -cpu host -smp 2 -m 5G -uuid "$GUEST_ID" -nic none -display none -monitor none -serial file:results.log \
+            -drive file=win.qcow2,if=ide,index=0,cache=unsafe -drive file=win.iso,if=ide,index=2,media=cdrom,readonly=on \
+            -drive file=lab.iso,if=ide,index=3,media=cdrom,readonly=on -drive file=floppy.img,format=raw,if=floppy,readonly=on -boot order=c,once=d &
+          vm=$!
+          trap 'kill "$vm" 2>/dev/null || true' EXIT
+          for i in {1..420}; do
+            sleep 5
+            kill -0 "$vm"
+            if grep -q '^FAIL' results.log; then cat results.log; exit 1; fi
+            if grep -qx 'PASS reboot login autostart paused 0/8 journal and files unchanged' results.log; then
+              cat results.log | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if (( i % 12 == 0 )); then du -h win.qcow2; tail -2 results.log; fi
+          done
+          exit 1
+
