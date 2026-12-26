@@ -1,0 +1,228 @@
+name: PaperLook Releaseprüfung
+run-name: PaperLook-Test ${{ inputs.request || 'aktuelle Version' }}
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Kennung des Freigabelaufs (leer für Wiederholung)
+        required: false
+        type: string
+      draft:
+        description: Entwurfs-ID (leer für den aktuellen öffentlichen Release)
+        required: false
+        type: string
+      digest:
+        description: Erwartete SHA-256 des MSI bei einem Entwurf
+        required: false
+        type: string
+permissions: {}
+jobs:
+  upgrade:
+    if: github.repository_id == '1511493884' && github.ref == 'refs/heads/main'
+    name: Windows / ${{ matrix.start }} / CSV ${{ matrix.csv }}
+    runs-on: windows-2022
+    timeout-minutes: 12
+    # GitHub requires push access for drafts. Only the download step receives a token.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        start: [legacy, stable]
+        csv: [standard, custom]
+    env:
+      START: ${{ matrix.start }}
+      CSV_MODE: ${{ matrix.csv }}
+      DRAFT: ${{ inputs.draft }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Download exact release files without running them
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ inputs.digest }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if('${{ runner.environment }}' -ne 'github-hosted'){throw 'Hosted runner required'}
+          $api="https://api.github.com/repos/culfin/PaperLook/releases"
+          $headers=@{Authorization="Bearer $env:GH_TOKEN"}
+          $latest=Invoke-RestMethod "$api/latest" -Headers $headers
+          $candidate=$latest
+          if($env:DRAFT){
+            if($env:DRAFT -notmatch '^[0-9]+$' -or $env:EXPECTED -notmatch '^[0-9a-f]{64}$'){throw 'Invalid inputs'}
+            $candidate=Invoke-RestMethod "$api/$env:DRAFT" -Headers $headers
+            if(!$candidate.draft){throw 'Draft required'}
+          }elseif($env:EXPECTED){throw 'Missing draft'}
+          $feed="$env:RUNNER_TEMP\Candidate"
+          [void][IO.Directory]::CreateDirectory($feed)
+          function FetchAsset($release,$name,$dest){
+            $asset=@($release.assets|Where-Object name -ceq $name)
+            if($asset.Count -ne 1 -or $asset[0].state -ne 'uploaded'){throw "Missing $name"}
+            $url="$api/assets/$($asset[0].id)"
+            Invoke-WebRequest $url -Headers @{Authorization=$headers.Authorization;Accept='application/octet-stream'} -OutFile $dest
+            if("sha256:$((Get-FileHash $dest).Hash)" -ne $asset[0].digest){throw "Digest mismatch $name"}
+          }
+          FetchAsset $candidate version.json "$feed\version.json"
+          $r=Get-Content "$feed\version.json" -Raw|ConvertFrom-Json
+          $v=$r.version
+          if($v -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,3}$' -or ($env:EXPECTED -and $env:EXPECTED -ne $r.sha256)){throw 'Invalid manifest'}
+          if($candidate.tag_name -cne "v$v" -and !($candidate.draft -and $candidate.tag_name -match '^check-[a-f0-9]{32}$' -and $latest.tag_name -ceq "v$v")){throw 'Wrong tag'}
+          foreach($brand in 'PaperNav','PaperLook'){
+            $name="$brand-$v-x64.msi"
+            FetchAsset $candidate $name "$feed\$name"
+            if((Get-FileHash "$feed\$name").Hash -ne $r.sha256){throw 'Unexpected MSI'}
+          }
+          $source=$latest
+          if($env:START -eq 'legacy'){
+            $source=Invoke-RestMethod "$api/tags/v2.5.0" -Headers $headers
+          }elseif($latest.tag_name -eq "v$v"){
+            $list=Invoke-RestMethod "${api}?per_page=100" -Headers $headers
+            $source=$list|Where-Object {!$_.draft -and !$_.prerelease -and $_.tag_name -match '^v\d+\.\d+\.\d+$' -and [version]$_.tag_name.Substring(1) -lt [version]$v}|Sort-Object {[version]$_.tag_name.Substring(1)} -Descending|Select-Object -First 1
+          }
+          if($source.tag_name -notmatch '^v\d+\.\d+\.\d+$'){throw 'Missing baseline'}
+          $from=$source.tag_name.Substring(1)
+          if([version]$from -ge [version]$v){throw 'Expected upgrade'}
+          $client=if([version]$from -lt [version]'2.7.0'){'PaperNav'}else{'PaperLook'}
+          $msi="$env:RUNNER_TEMP\baseline.msi"
+          FetchAsset $source "$client-$from-x64.msi" $msi
+          if($from -eq '2.5.0' -and (Get-FileHash $msi).Hash -ne '92B8B8143754C603E50AD935C5B1A34C42C421B083914F79C7DB5D1057381109'){throw 'Unexpected legacy MSI'}
+          "BASE_VERSION=$from","TARGET_VERSION=$v","CLIENT_NAME=$client","MSI_SHA=$($r.sha256)"|Add-Content $env:GITHUB_ENV
+          Write-Host "Testing $client $from to PaperLook $v / SHA256 $($r.sha256)"
+      - name: Install baseline and create eight synthetic workflows
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe="$env:LOCALAPPDATA\Programs\Belegblick\Belegblick.exe"
+          $d="$env:LOCALAPPDATA\Belegblick\Daten"
+          if((Test-Path $exe) -or (Test-Path $d)){throw 'Expected fresh profile'}
+          $msi="$env:RUNNER_TEMP\baseline.msi"
+          $p=Start-Process msiexec.exe -ArgumentList ('/i "'+$msi+'" /qn /norestart REBOOT=ReallySuppress') -Wait -WindowStyle Hidden -PassThru
+          if($p.ExitCode -ne 0){throw "Baseline MSI exit $($p.ExitCode)"}
+          if((Get-Item $exe).VersionInfo.FileVersion -ne "$env:BASE_VERSION.0"){throw 'Wrong baseline'}
+          Write-Host 'PASS installed baseline in empty profile'
+          [void][Reflection.Assembly]::LoadFrom($exe)
+          $test="$env:RUNNER_TEMP\Mock"
+          $plan=[Belegblick.SetupPlan]::new()
+          $plan.originals="$test\Originals"
+          $plan.consume="$test\Inbox"
+          $plan.client="$test\Destination"
+          $plan.archive="$test\Archive"
+          if($env:CSV_MODE -eq 'custom'){
+            $plan.backup="$test\CSV"
+            [void][IO.Directory]::CreateDirectory($plan.backup)
+          }
+          $daily='Tagesabschl'+[char]252+'sse'
+          foreach($n in 'Rechnungen','Kasse','Steuerberater',$daily){
+            [void][IO.Directory]::CreateDirectory("$($plan.originals)\$n")
+            if($n -ne 'Rechnungen'){[void][IO.Directory]::CreateDirectory("$($plan.consume)\$n")}
+            if($n -ne $daily){[void][IO.Directory]::CreateDirectory("$($plan.client)\$n")}
+          }
+          [void][IO.Directory]::CreateDirectory("$($plan.consume)\Digitale Zahlungsbelege")
+          [void][IO.Directory]::CreateDirectory($plan.archive)
+          $e=[Belegblick.Engine]::new($d)
+          [void]$e.Suggest($plan)
+          $e.Setup($plan)
+          $backupPath=if($env:CSV_MODE -eq 'custom'){"$test\CSV"}else{"$d\CSV-Sicherung"}
+          if($e.rules[4].backup -ne $backupPath){throw 'Backup path'}
+          if($e.rules.Count -ne 8){throw 'Missing rules'}
+          [IO.File]::WriteAllText("$test\Originals\Kasse\existing.txt",'baseline only')
+          [void]$e.Test($e.rules)
+          foreach($r in $e.rules){$e.Arm($r.id)}
+          $e.Start()
+          [Belegblick.Background]::Persist($e)
+          [IO.File]::WriteAllText("$test\Originals\Rechnungen\before.txt",'prior receipt')
+          $e.Tick()
+          $e.Tick()
+          if(!$e.running){throw $e.status}
+          [IO.File]::Move("$test\Destination\Rechnungen\before.txt","$test\removed.txt")
+          [IO.File]::Move("$test\Originals\Rechnungen\before.txt","$test\outside.txt")
+          if(@(Get-ChildItem "$d\Journal\*.json").Count -ne 1){throw 'Missing old journal'}
+          if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count){throw 'Queue not empty'}
+          if((Test-Path "$d\Updatequelle.txt") -or (Test-Path "$d\UpdateStatus.txt")){throw 'Unexpected override'}
+          $url="https://github.com/culfin/$env:CLIENT_NAME/releases/latest/download"
+          if([Belegblick.Updates]::Info($d).source -ne $url){throw 'Wrong default'}
+          if($env:DRAFT){
+            # Use a private local feed on this runner. The app checks its signature and installs unattended.
+            if([Belegblick.Updates]::TestFeed($url) -ne 0){throw 'Live GitHub feed failed'}
+            [IO.File]::WriteAllText("$d\Updatequelle.txt","$env:RUNNER_TEMP\Candidate")
+          }
+          Write-Host 'PASS 8 active template rules, protected baseline and real baseline ticket with both copies outside monitored paths'
+      - name: Observe automatic update and exercise all eight workflows
+        run: |
+          $ErrorActionPreference='Stop'
+          $exe="$env:LOCALAPPDATA\Programs\Belegblick\Belegblick.exe"
+          $d="$env:LOCALAPPDATA\Belegblick\Daten"
+          $test="$env:RUNNER_TEMP\Mock"
+          $v=$env:TARGET_VERSION
+          $dir="$d\Updates\$v"
+          $files=@(Get-ChildItem "$d\Workflows.json","$d\Hintergrund.json","$d\*.bestand","$d\Journal\*.json" | Get-FileHash)
+          if($files.Count -ne 11){throw 'Expected 11 files'}
+          $first=Start-Process $exe -ArgumentList '--worker' -WindowStyle Hidden -PassThru
+          $last=''
+          $ok=$false
+          foreach($i in 1..150){
+            Start-Sleep -Seconds 1
+            if(Test-Path "$d\UpdateStatus.txt"){
+              $msg=[IO.File]::ReadAllText("$d\UpdateStatus.txt")
+              if($msg -ne $last){Write-Host $msg;$last=$msg}
+              if($msg -match 'fehlgeschlagen|unterbrochen'){throw 'Auto-update failed'}
+              if($msg -like "Version $v installiert*" -and (Test-Path "$d\Status.json")){
+                $health=Get-Content "$d\Status.json" -Raw|ConvertFrom-Json
+                if($health.pid -ne $first.Id -and !$health.problem -and $first.HasExited){$ok=$true;break}
+              }
+            }
+          }
+          if(!$ok){throw 'No automatic restart after 150 seconds'}
+          $info=(Get-Item $exe).VersionInfo
+          if($info.FileVersion -ne "$v.0" -or $info.ProductName -ne 'PaperLook'){throw 'Wrong updated version'}
+          if((Get-Process -Id $health.pid).Path -ne $exe){throw 'Worker not running'}
+          $expectedFeed=if($env:DRAFT){"$env:RUNNER_TEMP\Candidate"}else{"https://github.com/culfin/$env:CLIENT_NAME/releases/latest/download"}
+          if([IO.File]::ReadAllText("$dir\Feed.txt") -ne $expectedFeed){throw 'Wrong source'}
+          if((Get-FileHash "$dir\$env:CLIENT_NAME-$v-x64.msi").Hash -ne $env:MSI_SHA){throw 'Wrong package'}
+          if(!(Test-Path "$dir\MSI.log") -or (Test-Path "$d\Update-bereit")){throw 'Installation not complete'}
+          Write-Host 'PASS verified package, automatic installation and worker restart'
+          $backup=@(Get-ChildItem "$d\Sicherungen" -Directory -Filter "$v-*")
+          if($backup.Count -ne 1){throw 'Missing backup'}
+          foreach($f in $files){
+            $saved=$backup[0].FullName+$f.Path.Substring($d.Length)
+            if((Get-FileHash $f.Path).Hash -ne $f.Hash -or (Get-FileHash $saved).Hash -ne $f.Hash){throw 'Workflow or backup changed'}
+          }
+          Write-Host 'PASS all 11 original and backup hashes match, including journal and 8 baselines'
+          [void][Reflection.Assembly]::LoadFrom($exe)
+          $e=[Belegblick.Engine]::new($d)
+          [Belegblick.Background]::Restore($e)
+          if(!$e.running -or @($e.rules|Where-Object enabled).Count -ne 8){throw 'Freigaben'}
+          if($env:DRAFT -and [Belegblick.Updates]::Info($d).source -ne $expectedFeed){throw 'Custom feed lost'}
+          $u=[Belegblick.Updates]::Info("$test\FreshDefaults")
+          if(!$u.enabled -or $u.source -ne 'https://github.com/culfin/PaperLook/releases/latest/download' -or [Belegblick.Updates]::TestFeed($u.source) -ne 0){throw 'New feed'}
+          Write-Host 'PASS 8 active workflows and verified PaperLook default GitHub feed'
+          [IO.File]::Copy("$test\removed.txt","$test\Originals\Kasse\renamed.txt")
+          $targets='Rechnungen','Kasse','Steuerberater','Kasse','Kasse','Kasse','Kasse'
+          foreach($i in 0..7){
+            $ext=if($i -in 4..6){'csv'}else{'txt'}
+            [IO.File]::WriteAllText("$($e.rules[$i].source)\item$i.$ext","synthetic-$i")
+          }
+          foreach($wait in 1..45){
+            Start-Sleep -Seconds 1
+            if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count -ge 7 -and (Test-Path "$test\Inbox\Digitale Zahlungsbelege\????-??-??-item7.txt")){break}
+          }
+          foreach($i in 0..6){
+            $ext=if($i -ge 4){'csv'}else{'txt'}
+            $out="$test\Destination\$($targets[$i])\item$i.$ext"
+            if([IO.File]::ReadAllText($out) -ne "synthetic-$i"){throw "Routing $i"}
+            $src="$($e.rules[$i].source)\item$i.$ext"
+            if($i -ge 4){
+              $hash=(Get-FileHash $out).Hash
+              if((Test-Path $src) -or (Get-FileHash "$($e.rules[$i].backup)\$hash.csv").Hash -ne $hash){throw 'CSV backup'}
+            }elseif((Get-FileHash $src).Hash -ne (Get-FileHash $out).Hash){throw 'Original changed'}
+          }
+          $dated=@(Get-ChildItem "$test\Inbox\Digitale Zahlungsbelege" -File)
+          if($dated.Count -ne 1 -or $dated[0].Name -notmatch '^\d{4}-\d\d-\d\d-item7\.txt$' -or [IO.File]::ReadAllText($dated[0].FullName) -ne 'synthetic-7'){throw 'Date rule'}
+          Write-Host 'PASS 4 copy routes, 3 CSV routes with backups and 1 date rename'
+          if(!(Select-String -Path "$d\Protokoll.jsonl" -Pattern 'Gesperrt.*renamed.txt' -Quiet)){throw 'Missing rejection'}
+          if(@(Get-ChildItem "$test\Destination" -Recurse -File).Count -ne 7 -or @(Get-ChildItem "$d\Journal\*.json").Count -ne 8){throw 'Unexpected delivery'}
+          if(!(Test-Path "$test\Originals\Kasse\existing.txt") -or !(Test-Path "$test\Originals\Kasse\renamed.txt")){throw 'Source removed'}
+          Write-Host 'PASS pre-upgrade receipt blocked with different name in another folder and existing file skipped'
+          [Belegblick.Background]::Halt($e)
+          "PASS $env:BASE_VERSION to $v (CSV $env:CSV_MODE) - 8 workflows, backup, journal and duplicate protection. SHA256 $env:MSI_SHA" | Out-File $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
