@@ -194,6 +194,7 @@ jobs:
           [Belegblick.Background]::Restore($e)
           if(!$e.running -or @($e.rules|Where-Object enabled).Count -ne 8){throw 'Freigaben'}
           if($env:DRAFT -and [Belegblick.Updates]::Info($d).source -ne $expectedFeed){throw 'Custom feed lost'}
+          [void][IO.Directory]::CreateDirectory("$test\FreshDefaults")
           $u=[Belegblick.Updates]::Info("$test\FreshDefaults")
           if(!$u.enabled -or $u.source -ne 'https://github.com/culfin/PaperLook/releases/latest/download' -or [Belegblick.Updates]::TestFeed($u.source) -ne 0){throw 'New feed'}
           Write-Host 'PASS 8 active workflows and verified PaperLook default GitHub feed'
